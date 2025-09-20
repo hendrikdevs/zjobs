@@ -247,6 +247,7 @@ pub fn JobQueue(comptime queue_config: QueueConfig) type {
         // slots first because they are cache-aligned
         _slots          : Slots        = [_]Slot{.{}} ** max_jobs,
         _threads        : Threads      = [_]Thread{undefined} ** max_threads,
+        _job_semaphore  : Thread.Semaphore = .{},
         _mutex          : Mutex        = .{},
         _live_queue     : LiveQueue    = .{},
         _free_queue     : FreeQueue    = .{},
@@ -351,7 +352,11 @@ pub fn JobQueue(comptime queue_config: QueueConfig) type {
             const was_stopping = self._stopping.swap(true, .monotonic);
             assert(was_stopping == false);
 
-            self._idle_event.set();
+            // self._idle_event.set();
+            // Post enough "events" so each thread can exit gracefully.
+            for (0..self._num_threads) |_| {
+                self._job_semaphore.post();
+            }
         }
 
         /// Waits for all threads to finish, then executes any remaining jobs
@@ -561,13 +566,9 @@ pub fn JobQueue(comptime queue_config: QueueConfig) type {
                 self.executeJob(old_id, .locked, .enqueue_free_index);
             }
 
-            const was_empty = self._live_queue.isEmpty();
-
             self._live_queue.enqueueAssumeNotFull(new_id);
 
-            if (was_empty) {
-                self._idle_event.set();
-            }
+            self._job_semaphore.post();
         }
 
         // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
@@ -576,9 +577,12 @@ pub fn JobQueue(comptime queue_config: QueueConfig) type {
             assert(self.notMainThread());
             assert(self.isUnlockedThread());
 
-            while (self.isRunning()) {
-                if (self._live_queue.isEmpty() and self.isStopping() == false) {
-                    self._idle_event.wait();
+            while (true) {
+                // Atomically waits for a job to be posted.
+                self._job_semaphore.wait();
+
+                if (!self.isRunning()) {
+                    break;
                 }
 
                 self.executeJobs(.unlocked, .dequeue_jobid_if_running);
